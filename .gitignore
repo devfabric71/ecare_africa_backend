@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+coverage/
+
+# Environment files - never commit real secrets
+.env
+.env.*
+!.env.example
+!.env.production.example
+
+# Local uploads, backups and database dumps
+uploads/
+*.dump
+*.dump.gz
+pgdata_test/
+
+# Logs, temp files and PIDs
+*.log
+logs/
+*.tmp
+.tmp/
+*.pid
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
