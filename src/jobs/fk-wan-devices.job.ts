@@ -19,6 +19,9 @@ let running = false;
 let maintenanceRunning = false;
 let lastDiscoverySyncAt = 0;
 const backupAttemptAt = new Map<string, number>();
+// Track which devices were online in the previous sweep so we can detect
+// the offline → online transition and trigger an immediate full log pull.
+const previousOnlineState = new Map<string, boolean>();
 
 function localParts(date: Date) {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -82,6 +85,12 @@ export async function queueAutomaticAttendancePulls(devices: AutomaticPullDevice
   await Promise.all(devices.map(async device => {
     if (device.school_id === null) return;
 
+    // Only pull from online devices. Offline devices have no live connection
+    // to the terminal, so a GET_LOG_DATA command will just sit pending.
+    // When the device comes back online it is detected as a transition below
+    // and immediately gets a fresh pull queued.
+    if (!device.is_online) return;
+
     const lastPullAt = device.last_logs_pull_at?.getTime() ?? 0;
     const pullDue = !lastPullAt || now.getTime() - lastPullAt >= LOG_PULL_INTERVAL_MS;
     if (!pullDue) return;
@@ -90,11 +99,9 @@ export async function queueAutomaticAttendancePulls(devices: AutomaticPullDevice
       const pending = await fkWanDeviceService.hasPendingDeviceCommand(device.device_uid, "GET_LOG_DATA");
       const pendingPullIsStale = !lastPullAt || now.getTime() - lastPullAt >= STALE_LOG_PULL_RETRY_MS;
 
-      // Queue commands against the Device-Server for every assigned terminal.
-      // Offline terminals retain the command and run it when they reconnect.
-      // Retry an old pending pull when the terminal is online so one stuck
-      // command cannot permanently block automatic attendance sync.
-      if (pending && (!device.is_online || !pendingPullIsStale)) return;
+      // Skip if a pull is already pending and not yet stale — the terminal
+      // is still processing it. Retry if it has been pending too long (stuck).
+      if (pending && !pendingPullIsStale) return;
 
       const queued = await fkWanDeviceService.queueFullAttendancePull(device.device_uid);
       if (queued.commandId) {
@@ -163,7 +170,28 @@ async function sweep() {
     // Keep these out of the fast attendance feed so a slow command cannot
     // starve log ingestion for every assigned device.
     void runDeviceMaintenance(assigned, now);
-    await queueAutomaticAttendancePulls(assigned, now);
+
+    // Detect devices that just came online (offline → online transition).
+    // Immediately clear their last_logs_pull_at so queueAutomaticAttendancePulls
+    // treats them as overdue and queues a full pull right away, pulling all
+    // logs that accumulated while they were offline.
+    const justCameOnline = assigned.filter(device => {
+      const wasOnline = previousOnlineState.get(device.device_uid);
+      const isOnline = device.is_online;
+      previousOnlineState.set(device.device_uid, isOnline);
+      return isOnline && wasOnline === false;
+    });
+    if (justCameOnline.length > 0) {
+      await Promise.all(justCameOnline.map(device => {
+        logger.info({ deviceUid: device.device_uid }, "FK WAN device came online — triggering immediate full log pull");
+        return prisma.fk_wan_devices.update({ where: { id: device.id }, data: { last_logs_pull_at: null } });
+      }));
+      // Re-read so the cleared last_logs_pull_at is visible to queueAutomaticAttendancePulls.
+      const refreshed = await prisma.fk_wan_devices.findMany({ where: { school_id: { not: null } } });
+      await queueAutomaticAttendancePulls(refreshed, now);
+    } else {
+      await queueAutomaticAttendancePulls(assigned, now);
+    }
 
     const assignedByUid = new Map(assigned.map(device => [device.device_uid, device]));
     if (!assignedByUid.size) return;
@@ -400,34 +428,31 @@ async function sweep() {
       }).catch(error => logger.warn({ err: error, studentId: item.student.id.toString() }, "FK attendance session SMS failed"));
     }
 
-    // Advance the cursor only from freshly inserted rows' own event timestamps,
-    // not from the receivedAt of all fetched logs.
-    // The old approach (maxReceivedByUid from every fetched log) caused the cursor
-    // to permanently overshoot: it advanced even when inserted:0, so the next sweep's
-    // `since` filter excluded all historical logs that were already seen but not yet
-    // ingested by this backend, starving the pipeline indefinitely.
-    const insertedTimestampsByUid = new Map<string, Date>();
-    for (const inserted of insertedRows) {
-      // Find the original row to get the deviceUid and timestamp
-      const original = uniqueRows.find(r => r.device_id === inserted.device_id && r.log_id === inserted.log_id);
-      if (!original) continue;
-      const deviceUid = String((original.raw_data as any)?.device_uid ?? "");
-      if (!deviceUid) continue;
-      const ts = inserted.timestamp instanceof Date ? inserted.timestamp : new Date(inserted.timestamp as string);
-      if (!Number.isNaN(ts.getTime())) {
-        const current = insertedTimestampsByUid.get(deviceUid);
-        if (!current || ts > current) insertedTimestampsByUid.set(deviceUid, ts);
+    // Advance the cursor only from freshly inserted rows' own event timestamps.
+    // Never advance from receivedAt of already-seen (refreshed) logs — that was
+    // the original bug: cursor advanced even when inserted:0, so the next sweep's
+    // `since` filter excluded all real new logs, starving the pipeline forever.
+    // When nothing is inserted this cycle the cursor stays put, keeping the
+    // 60-second overlap window intact so new scans are always caught next sweep.
+    if (insertedRows.length > 0) {
+      const insertedTimestampsByUid = new Map<string, Date>();
+      for (const inserted of insertedRows) {
+        const original = uniqueRows.find(r => r.device_id === inserted.device_id && r.log_id === inserted.log_id);
+        if (!original) continue;
+        const deviceUid = String((original.raw_data as any)?.device_uid ?? "");
+        if (!deviceUid) continue;
+        const ts = inserted.timestamp instanceof Date ? inserted.timestamp : new Date(inserted.timestamp as string);
+        if (!Number.isNaN(ts.getTime())) {
+          const current = insertedTimestampsByUid.get(deviceUid);
+          if (!current || ts > current) insertedTimestampsByUid.set(deviceUid, ts);
+        }
       }
-    }
-    // Fall back to receivedAt-based cursor only when no rows were inserted this
-    // cycle, to ensure the cursor still advances past logs that the Device-Server
-    // has already delivered and that were fully refreshed (not new).
-    const cursorSourceByUid = insertedTimestampsByUid.size > 0 ? insertedTimestampsByUid : maxReceivedByUid;
-    for (const [deviceUid, cursorTs] of cursorSourceByUid) {
-      const existing = await prisma.fk_wan_devices.findUnique({ where: { device_uid: deviceUid }, select: { last_attendance_received_at: true } });
-      // Only advance — never move the cursor backward.
-      if (!existing?.last_attendance_received_at || cursorTs > existing.last_attendance_received_at) {
-        await prisma.fk_wan_devices.update({ where: { device_uid: deviceUid }, data: { last_attendance_received_at: cursorTs } });
+      for (const [deviceUid, cursorTs] of insertedTimestampsByUid) {
+        const existing = await prisma.fk_wan_devices.findUnique({ where: { device_uid: deviceUid }, select: { last_attendance_received_at: true } });
+        // Only advance — never move the cursor backward.
+        if (!existing?.last_attendance_received_at || cursorTs > existing.last_attendance_received_at) {
+          await prisma.fk_wan_devices.update({ where: { device_uid: deviceUid }, data: { last_attendance_received_at: cursorTs } });
+        }
       }
     }
     logger.info({ fetched: logs.length, accepted: rows.length, inserted: insertedRows.length, refreshed }, "FK WAN attendance sync completed");
