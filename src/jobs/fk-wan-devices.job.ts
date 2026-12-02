@@ -372,7 +372,7 @@ async function sweep() {
     // concurrent/retried pull that loses the unique-key race must not notify
     // parents a second time.
     const insertedRows = freshRows.length
-      ? await prisma.attendance_logs.createManyAndReturn({ data: freshRows, skipDuplicates: true, select: { device_id: true, log_id: true } })
+      ? await prisma.attendance_logs.createManyAndReturn({ data: freshRows, skipDuplicates: true, select: { device_id: true, log_id: true, timestamp: true } })
       : [];
     const freshLogIds = new Set(insertedRows.map(row => `${row.device_id}:${row.log_id}`));
     for (const item of notificationRows.values()) {
@@ -399,8 +399,36 @@ async function sweep() {
         },
       }).catch(error => logger.warn({ err: error, studentId: item.student.id.toString() }, "FK attendance session SMS failed"));
     }
-    for (const [deviceUid, receivedAt] of maxReceivedByUid) {
-      await prisma.fk_wan_devices.update({ where: { device_uid: deviceUid }, data: { last_attendance_received_at: receivedAt } });
+
+    // Advance the cursor only from freshly inserted rows' own event timestamps,
+    // not from the receivedAt of all fetched logs.
+    // The old approach (maxReceivedByUid from every fetched log) caused the cursor
+    // to permanently overshoot: it advanced even when inserted:0, so the next sweep's
+    // `since` filter excluded all historical logs that were already seen but not yet
+    // ingested by this backend, starving the pipeline indefinitely.
+    const insertedTimestampsByUid = new Map<string, Date>();
+    for (const inserted of insertedRows) {
+      // Find the original row to get the deviceUid and timestamp
+      const original = uniqueRows.find(r => r.device_id === inserted.device_id && r.log_id === inserted.log_id);
+      if (!original) continue;
+      const deviceUid = String((original.raw_data as any)?.device_uid ?? "");
+      if (!deviceUid) continue;
+      const ts = inserted.timestamp instanceof Date ? inserted.timestamp : new Date(inserted.timestamp as string);
+      if (!Number.isNaN(ts.getTime())) {
+        const current = insertedTimestampsByUid.get(deviceUid);
+        if (!current || ts > current) insertedTimestampsByUid.set(deviceUid, ts);
+      }
+    }
+    // Fall back to receivedAt-based cursor only when no rows were inserted this
+    // cycle, to ensure the cursor still advances past logs that the Device-Server
+    // has already delivered and that were fully refreshed (not new).
+    const cursorSourceByUid = insertedTimestampsByUid.size > 0 ? insertedTimestampsByUid : maxReceivedByUid;
+    for (const [deviceUid, cursorTs] of cursorSourceByUid) {
+      const existing = await prisma.fk_wan_devices.findUnique({ where: { device_uid: deviceUid }, select: { last_attendance_received_at: true } });
+      // Only advance — never move the cursor backward.
+      if (!existing?.last_attendance_received_at || cursorTs > existing.last_attendance_received_at) {
+        await prisma.fk_wan_devices.update({ where: { device_uid: deviceUid }, data: { last_attendance_received_at: cursorTs } });
+      }
     }
     logger.info({ fetched: logs.length, accepted: rows.length, inserted: insertedRows.length, refreshed }, "FK WAN attendance sync completed");
   } catch (error) {
