@@ -109,11 +109,16 @@ describe('sendAttendanceNotification', () => {
 
     expect(sendSMS).toHaveBeenCalledWith(
       '+256773666640',
-      expect.stringContaining('Session: Morning; window: Arrived on time (07:00-09:00).'),
+      expect.stringContaining('Attendance: Amina Kato · Arrived on time'),
       undefined,
       '1',
       expect.objectContaining({ recipientType: 'parent', triggerType: 'school_entry', templateId: BigInt(99) })
     );
+    // Short SMS: no session name or window time range, and the label is not repeated.
+    const sentMessage = (sendSMS as jest.Mock).mock.calls[0][1] as string;
+    expect(sentMessage).not.toContain('Session:');
+    expect(sentMessage).not.toContain('07:00-09:00');
+    expect(sentMessage.match(/Arrived on time/g)).toHaveLength(1);
     expect(result).toEqual({ id: 'log-session' });
   });
 
