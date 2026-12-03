@@ -38,6 +38,43 @@ function localWeekKey(date: Date) {
   return localDay.toISOString().slice(0, 10);
 }
 
+// ── One attendance SMS per student, per session, per day ─────────────────────
+// Every new scan inside an SMS-enabled session window notifies parents, no
+// matter how late the log reaches the server (network/power outages). The
+// session is resolved from the tap time, and the day is the tap's local date.
+// The unique row in attendance_session_sms is the claim: a second tap for the
+// same student/session/day fails the insert and sends nothing.
+function sessionSmsKey(mode: string, sessionName: string) {
+  return `${mode || "gate"}:${sessionName.trim().toLowerCase()}`.slice(0, 255);
+}
+
+function localAttendanceDate(date: Date) {
+  const parts = localParts(date);
+  return new Date(`${parts.year}-${parts.month}-${parts.day}T00:00:00.000Z`);
+}
+
+async function claimSessionSms(input: { schoolId: bigint; studentId: bigint; sessionKey: string; attendanceDate: Date; logId: string }) {
+  try {
+    const claim = await prisma.attendance_session_sms.create({
+      data: {
+        school_id: input.schoolId, student_id: input.studentId, session_key: input.sessionKey,
+        attendance_date: input.attendanceDate, log_id: input.logId, status: "sending",
+      },
+      select: { id: true },
+    });
+    return claim.id;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && (error as { code?: string }).code === "P2002") return null;
+    throw error;
+  }
+}
+
+async function settleSessionSms(claimId: bigint, sent: boolean) {
+  // Release a failed claim so the student's next tap in the same session retries.
+  if (sent) await prisma.attendance_session_sms.update({ where: { id: claimId }, data: { status: "sent" } });
+  else await prisma.attendance_session_sms.delete({ where: { id: claimId } });
+}
+
 function asString(value: unknown): string | null {
   if (value === undefined || value === null || value === "") return null;
   return String(value).slice(0, 255);
@@ -266,6 +303,8 @@ async function sweep() {
       windowLabel: string;
       windowStart: string;
       windowEnd: string;
+      sessionKey: string;
+      attendanceDate: Date;
     }>();
     for (const { log, deviceUid, device, appDevice, raw, timestamp, userId } of validLogs) {
       // The receive timestamp changes when the same device log is re-fetched.
@@ -320,12 +359,13 @@ async function sweep() {
         sync_state: "synced",
         synced_at: new Date(),
       });
+      // The device server's "historical" label is ignored on purpose: every
+      // pulled tap carries it. Duplicates are prevented per session instead.
       const smsEligible = Boolean(
         student &&
         resolved.session &&
         resolved.window &&
-        isDeviceSessionSmsEligible(resolved) &&
-        raw.source !== "historical"
+        isDeviceSessionSmsEligible(resolved)
       );
       scanDiagnostics.set(`${localDeviceId}:${logId}`, {
         deviceUid,
@@ -336,6 +376,7 @@ async function sweep() {
         status: resolved.status,
         sessionSendSms: resolved.session?.send_sms ?? null,
         scanSource: raw.source ?? null,
+        delaySeconds: Math.round((Date.now() - timestamp.getTime()) / 1000),
         scannedAt: timestamp.toISOString(),
         smsEligible,
       });
@@ -357,6 +398,8 @@ async function sweep() {
           windowLabel: String(resolved.window.label ?? ""),
           windowStart: String(resolved.window.start_time ?? resolved.window.start ?? ""),
           windowEnd: String(resolved.window.end_time ?? resolved.window.end ?? ""),
+          sessionKey: sessionSmsKey(mode, resolved.session.name),
+          attendanceDate: localAttendanceDate(timestamp),
         });
       }
     }
@@ -428,8 +471,31 @@ async function sweep() {
     for (const inserted of insertedRows) {
       logger.info(scanDiagnostics.get(`${inserted.device_id}:${inserted.log_id}`) ?? {}, "FK WAN new scan stored");
     }
-    for (const item of notificationRows.values()) {
-      if (!freshLogIds.has(`${item.row.device_id}:${item.row.log_id}`)) continue;
+    // Oldest tap first, so the first scan of a session is the one that notifies.
+    const freshNotifications = [...notificationRows.values()]
+      .filter(item => freshLogIds.has(`${item.row.device_id}:${item.row.log_id}`))
+      .sort((a, b) => a.row.timestamp.getTime() - b.row.timestamp.getTime());
+    for (const item of freshNotifications) {
+      const dedupe = {
+        studentId: item.student.id.toString(), sessionKey: item.sessionKey,
+        attendanceDate: item.attendanceDate.toISOString().slice(0, 10), logId: item.row.log_id,
+      };
+      let claimId: bigint | null;
+      try {
+        claimId = await claimSessionSms({
+          schoolId: item.row.school_id, studentId: item.student.id, sessionKey: item.sessionKey,
+          attendanceDate: item.attendanceDate, logId: item.row.log_id,
+        });
+      } catch (error) {
+        logger.warn({ err: error, ...dedupe }, "Attendance SMS claim failed; SMS not sent for this scan");
+        continue;
+      }
+      if (!claimId) {
+        logger.info(dedupe, "Attendance SMS skipped: already sent for this student, session and day");
+        continue;
+      }
+      const claim = claimId;
+      logger.info(dedupe, "Attendance SMS sending for new session scan");
       void sendAttendanceNotification({
         schoolId: item.row.school_id, studentId: item.student.id,
         kind: item.kind, occurredAt: item.row.timestamp, templateId: item.templateId,
@@ -450,7 +516,16 @@ async function sweep() {
           window_start: item.windowStart,
           window_end: item.windowEnd,
         },
-      }).catch(error => logger.warn({ err: error, studentId: item.student.id.toString() }, "FK attendance session SMS failed"));
+      })
+        .then(
+          result => Boolean(result),
+          error => {
+            logger.warn({ err: error, ...dedupe }, "FK attendance session SMS failed");
+            return false;
+          },
+        )
+        .then(sent => settleSessionSms(claim, sent))
+        .catch(error => logger.warn({ err: error, ...dedupe }, "Attendance SMS claim could not be updated"));
     }
 
     // Advance the cursor only from freshly inserted rows' own event timestamps.

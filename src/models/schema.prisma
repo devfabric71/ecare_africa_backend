@@ -3111,3 +3111,21 @@ model dos_work_items {
   @@index([school_id, student_id])
   @@index([created_at])
 }
+
+/// One parent SMS per student, per attendance session, per local day.
+/// The unique row is claimed before sending so device re-pulls, late-arriving
+/// logs and repeated taps never notify parents twice for the same session.
+model attendance_session_sms {
+  id              BigInt   @id @default(autoincrement())
+  school_id       BigInt
+  student_id      BigInt
+  session_key     String   @db.VarChar(255)
+  attendance_date DateTime @db.Date
+  log_id          String?  @db.Text
+  status          String   @default("sending") @db.VarChar(20)
+  created_at      DateTime @default(now()) @db.Timestamptz(3)
+  updated_at      DateTime @updatedAt @db.Timestamptz(3)
+
+  @@unique([school_id, student_id, session_key, attendance_date], map: "attendance_session_sms_dedupe_key")
+  @@index([school_id, attendance_date])
+}
