@@ -248,20 +248,13 @@ const buildMessage = async (
     ...context
   });
 
-  const sessionName = String(context.session_name ?? "").trim();
+  // Keep SMS short: append only the window's status label (for example
+  // "Late arrival" or "Arrived on time"), not the session name or time range.
+  // Skip it when the template already contains the label.
   const windowLabel = String(context.window_label ?? context.session_window_label ?? "").trim();
-  const windowStart = String(context.window_start ?? "").trim();
-  const windowEnd = String(context.window_end ?? "").trim();
-  const windowRange = windowStart && windowEnd ? ` (${windowStart}-${windowEnd})` : "";
-  const sessionWindowLine = sessionName || windowLabel
-    ? `Session: ${sessionName || "Attendance"}; window: ${windowLabel || "configured"}${windowRange}.`
-    : "";
-  // Ensure the selected session/window is visible even when an older custom
-  // template does not yet use the new interpolation variables.
-  const withSessionWindow = sessionWindowLine &&
-    !(sessionName && renderedMessage.toLocaleLowerCase().includes(sessionName.toLocaleLowerCase()) &&
-      windowLabel && renderedMessage.toLocaleLowerCase().includes(windowLabel.toLocaleLowerCase()))
-    ? `${renderedMessage}\n${sessionWindowLine}`
+  const withSessionWindow = windowLabel &&
+    !renderedMessage.toLocaleLowerCase().includes(windowLabel.toLocaleLowerCase())
+    ? `${renderedMessage}\n${windowLabel}`
     : renderedMessage;
 
   return {
