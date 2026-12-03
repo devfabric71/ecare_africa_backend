@@ -225,19 +225,26 @@ async function sweep() {
       const receivedAt = eventDate(log.receivedAt);
       if (receivedAt && receivedAt > (maxReceivedByUid.get(uid) ?? new Date(0))) maxReceivedByUid.set(uid, receivedAt);
     }
+    // Diagnostics: count why fetched logs were dropped before storage, so a
+    // scan that never reaches attendance_logs (and so never sends SMS) can be explained.
+    const dropped = { unassignedDevice: 0, noAppDevice: 0, badPayload: 0, badTimestamp: 0 };
     const validLogs = logs.flatMap(log => {
       const deviceUid = String(log?.deviceId || "");
       const device = assignedByUid.get(deviceUid);
       const payload = log?.payload;
-      if (!device) return [];
+      if (!device) { dropped.unassignedDevice += 1; return []; }
       const appDevice = appDeviceByUid.get(`${device.school_id}:${deviceUid}`);
-      if (!device || !appDevice || !payload || typeof payload !== "object") return [];
+      if (!appDevice) { dropped.noAppDevice += 1; return []; }
+      if (!payload || typeof payload !== "object") { dropped.badPayload += 1; return []; }
       const raw = payload as Record<string, unknown>;
       const timestamp = eventDate(raw.io_time ?? raw.timestamp, log.receivedAt);
       const userId = asString(raw.user_id ?? raw.userId);
-      if (!timestamp) return [];
+      if (!timestamp) { dropped.badTimestamp += 1; return []; }
       return [{ log, deviceUid, device, appDevice, raw, timestamp, userId }];
     });
+    if (Object.values(dropped).some(count => count > 0)) {
+      logger.warn({ dropped }, "FK WAN attendance logs dropped before storage");
+    }
     const schoolIds = [...new Set(validLogs.map(item => item.device.school_id!.toString()))].map(BigInt);
     const userIds = [...new Set(validLogs.map(item => item.userId).filter((id): id is string => Boolean(id)))];
     const students = schoolIds.length && userIds.length ? await prisma.students.findMany({
@@ -249,6 +256,7 @@ async function sweep() {
     }) : [];
     const studentByKey = new Map(students.map(student => [`${student.school_id}:${student.device_user_id}`, student]));
     const rows = [];
+    const scanDiagnostics = new Map<string, Record<string, unknown>>();
     const notificationRows = new Map<string, {
       row: any;
       student: (typeof students)[number];
@@ -312,13 +320,26 @@ async function sweep() {
         sync_state: "synced",
         synced_at: new Date(),
       });
-      if (
+      const smsEligible = Boolean(
         student &&
         resolved.session &&
         resolved.window &&
         isDeviceSessionSmsEligible(resolved) &&
         raw.source !== "historical"
-      ) {
+      );
+      scanDiagnostics.set(`${localDeviceId}:${logId}`, {
+        deviceUid,
+        deviceUserId: userId,
+        studentMatched: Boolean(student),
+        session: resolved.sessionName,
+        window: resolved.window?.label ?? null,
+        status: resolved.status,
+        sessionSendSms: resolved.session?.send_sms ?? null,
+        scanSource: raw.source ?? null,
+        scannedAt: timestamp.toISOString(),
+        smsEligible,
+      });
+      if (smsEligible && student && resolved.session && resolved.window) {
         const mode = String(appDevice.mode ?? "");
         const direction = directionLabel(raw.io_mode);
         const sourceType = mode === "boarding"
@@ -403,6 +424,10 @@ async function sweep() {
       ? await prisma.attendance_logs.createManyAndReturn({ data: freshRows, skipDuplicates: true, select: { device_id: true, log_id: true, timestamp: true } })
       : [];
     const freshLogIds = new Set(insertedRows.map(row => `${row.device_id}:${row.log_id}`));
+    // One line per genuinely new scan explaining whether an SMS will be attempted.
+    for (const inserted of insertedRows) {
+      logger.info(scanDiagnostics.get(`${inserted.device_id}:${inserted.log_id}`) ?? {}, "FK WAN new scan stored");
+    }
     for (const item of notificationRows.values()) {
       if (!freshLogIds.has(`${item.row.device_id}:${item.row.log_id}`)) continue;
       void sendAttendanceNotification({
